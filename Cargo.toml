@@ -1,0 +1,15 @@
+[package]
+name = "pdanet-linux"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Linux client for the PdaNet+ Android app (clean-room; protocol derived from analysing the Android side)"
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "net", "io-util", "signal", "macros"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
