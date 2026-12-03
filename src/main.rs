@@ -1,13 +1,10 @@
 //! pdanet-linux: tunnel this machine's IPv4 traffic through a phone running PdaNet+ (USB mode).
 
-mod config;
-mod filter;
-mod netcfg;
-mod proto;
-mod session;
-mod tun;
-
-use config::Cli;
+use pdanet_linux::{
+    config::{self, Cli},
+    events::{self, Event},
+    netcfg, session, tun,
+};
 use std::{error::Error, sync::Arc};
 
 #[tokio::main(flavor = "current_thread")]
@@ -40,5 +37,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let stats = Arc::new(session::Stats::default());
     let result = session::run(&cfg, tun, stats.clone()).await;
     eprintln!("{}", stats.summary());
+    if cfg.managed {
+        let reason = match &result {
+            Ok(()) => "stopped on request".to_owned(),
+            Err(err) => err.to_string(),
+        };
+        events::emit(&Event::Stopped { reason });
+    }
     Ok(result?)
 }

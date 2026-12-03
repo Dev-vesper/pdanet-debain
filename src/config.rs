@@ -20,6 +20,7 @@ OPTIONS:
     --default-route       send ALL IPv4 traffic through the phone (adds 0.0.0.0/1 and 128.0.0.0/1)
     --dns IPV4            set this resolver on the TUN link with resolvectl (needs systemd-resolved)
     --client-version N    version number announced to the phone [default: 523]
+    --managed             run under a supervisor: print events on stdout, stop when stdin closes
     -v, --verbose         print messages received from the phone
     -h, --help            show this help
 ";
@@ -70,6 +71,7 @@ pub struct Config {
     pub dns: Option<Ipv4Addr>,
     pub client_version: i32,
     pub verbose: bool,
+    pub managed: bool,
 }
 
 impl Config {
@@ -104,6 +106,7 @@ impl Cli {
             dns: None,
             client_version: 523,
             verbose: false,
+            managed: false,
         };
         while let Some(flag) = args.next() {
             let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
@@ -111,6 +114,7 @@ impl Cli {
                 "-h" | "--help" => return Ok(Cli::Help),
                 "-v" | "--verbose" => cfg.verbose = true,
                 "--default-route" => cfg.default_route = true,
+                "--managed" => cfg.managed = true,
                 "--port" => port = Some(parse_num::<u16>("--port", &value("--port")?)?),
                 "--host" => cfg.host = value("--host")?,
                 "--tun" => cfg.tun_name = valid_ifname(value("--tun")?)?,
@@ -194,6 +198,12 @@ mod tests {
         assert!(parse(&["--port", "1", "--tun", "waytoolonginterfacename"]).is_err());
         assert!(parse(&["--port", "1", "--bogus"]).is_err());
         assert!(parse(&["--port"]).is_err());
+    }
+
+    #[test]
+    fn managed_flag() {
+        assert!(!config(&["--port", "1"]).managed);
+        assert!(config(&["--port", "1", "--managed"]).managed);
     }
 
     #[test]

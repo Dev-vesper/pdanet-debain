@@ -2,19 +2,21 @@
 
 use crate::{
     config::Config,
+    events::{self, Event, StatsSnapshot},
     filter::{self, Verdict},
     proto::{self, PhoneMessage},
     tun::Tun,
 };
 use std::{
     io,
+    time::Duration,
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
         Arc,
     },
 };
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{tcp::OwnedWriteHalf, TcpStream},
     signal::unix::{signal, SignalKind},
 };
@@ -33,24 +35,33 @@ impl Stats {
         self.verdicts[verdict as usize].fetch_add(1, Relaxed);
     }
 
-    pub fn summary(&self) -> String {
-        let mut text = format!(
-            "to phone: {} packets / {} bytes; from phone: {} packets / {} bytes",
-            self.to_phone.load(Relaxed),
-            self.to_phone_bytes.load(Relaxed),
-            self.from_phone.load(Relaxed),
-            self.from_phone_bytes.load(Relaxed),
-        );
-        let dropped: Vec<String> = Verdict::ALL
+    pub fn snapshot(&self) -> StatsSnapshot {
+        let not_sent = Verdict::ALL
             .iter()
             .filter(|v| **v != Verdict::Forward)
             .filter_map(|v| match self.verdicts[*v as usize].load(Relaxed) {
                 0 => None,
-                n => Some(format!("{}={n}", v.label())),
+                n => Some((v.label().to_owned(), n)),
             })
             .collect();
-        if !dropped.is_empty() {
-            text.push_str(&format!("; not sent: {}", dropped.join(", ")));
+        StatsSnapshot {
+            up_packets: self.to_phone.load(Relaxed),
+            up_bytes: self.to_phone_bytes.load(Relaxed),
+            down_packets: self.from_phone.load(Relaxed),
+            down_bytes: self.from_phone_bytes.load(Relaxed),
+            not_sent,
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        let s = self.snapshot();
+        let mut text = format!(
+            "to phone: {} packets / {} bytes; from phone: {} packets / {} bytes",
+            s.up_packets, s.up_bytes, s.down_packets, s.down_bytes
+        );
+        if !s.not_sent.is_empty() {
+            let items: Vec<String> = s.not_sent.iter().map(|(label, n)| format!("{label}={n}")).collect();
+            text.push_str(&format!("; not sent: {}", items.join(", ")));
         }
         text
     }
@@ -92,6 +103,7 @@ async fn downstream(
     tun: Arc<Tun>,
     stats: Arc<Stats>,
     verbose: bool,
+    managed: bool,
 ) -> io::Result<()> {
     loop {
         let msg = match proto::read_message(&mut phone).await {
@@ -104,8 +116,20 @@ async fn downstream(
             tun.write_packet(&msg.payload).await?;
             stats.from_phone.fetch_add(1, Relaxed);
             stats.from_phone_bytes.fetch_add(msg.payload.len() as u64, Relaxed);
-        } else if verbose {
-            eprintln!("{}", describe(&msg));
+        } else {
+            if managed {
+                let h = &msg.header;
+                events::emit(&Event::Phone {
+                    kind: h.kind,
+                    subtype: h.subtype,
+                    flags: h.flags,
+                    extra: h.extra,
+                    text: String::from_utf8_lossy(&msg.payload).into_owned(),
+                });
+            }
+            if verbose {
+                eprintln!("{}", describe(&msg));
+            }
         }
     }
 }
@@ -127,14 +151,50 @@ pub async fn run(cfg: &Config, tun: Arc<Tun>, stats: Arc<Stats>) -> io::Result<(
     proto::encode_command(proto::CMD_HELLO, cfg.client_version, proto::HELLO_FLAG_TYPE_1, &[], &mut hello);
     write_half.write_all(&hello).await?;
     eprintln!("connected to the phone; tunnel `{}` is up ({} routes). Ctrl+C to stop.", tun.name(), cfg.routes().len());
+    if cfg.managed {
+        events::emit(&Event::Connected { tun: tun.name().to_owned(), routes: cfg.routes().len() });
+    }
 
     let up = upstream(tun.clone(), write_half, stats.clone());
-    let down = downstream(BufReader::with_capacity(64 * 1024, read_half), tun, stats, cfg.verbose);
+    let down = downstream(BufReader::with_capacity(64 * 1024, read_half), tun, stats.clone(), cfg.verbose, cfg.managed);
     let mut sigterm = signal(SignalKind::terminate())?;
-    tokio::select! {
+    let ticker = cfg.managed.then(|| tokio::spawn(report_stats(stats)));
+    let stop_requested = async {
+        if cfg.managed {
+            wait_for_stop_request().await
+        } else {
+            std::future::pending::<()>().await
+        }
+    };
+    let result = tokio::select! {
         result = up => result,
         result = down => result,
         _ = tokio::signal::ctrl_c() => { eprintln!("interrupted, shutting down"); Ok(()) }
         _ = sigterm.recv() => { eprintln!("terminated, shutting down"); Ok(()) }
+        _ = stop_requested => { eprintln!("stop requested by the supervisor, shutting down"); Ok(()) }
+    };
+    if let Some(ticker) = ticker {
+        ticker.abort();
+    }
+    result
+}
+
+/// Emits a statistics event every second while running under a supervisor.
+async fn report_stats(stats: Arc<Stats>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tick.tick().await;
+        events::emit(&Event::Stats(stats.snapshot()));
+    }
+}
+
+/// A supervisor stops us by closing our stdin (also happens if it crashes) or sending `quit`.
+async fn wait_for_stop_request() {
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        match lines.next_line().await {
+            Ok(Some(line)) if line.trim() != "quit" => continue,
+            _ => return,
+        }
     }
 }

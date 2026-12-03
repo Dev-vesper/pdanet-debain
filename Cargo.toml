@@ -1,13 +1,28 @@
 [package]
 name = "pdanet-linux"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.75"
 description = "Linux client for the PdaNet+ Android app (clean-room; protocol derived from analysing the Android side)"
 
 [dependencies]
-tokio = { version = "1", features = ["rt", "net", "io-util", "signal", "macros"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "io-std", "signal", "time", "macros"] }
 libc = "0.2"
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"], optional = true }
+crossterm = { version = "0.28", optional = true }
+
+[features]
+default = ["tui"]
+tui = ["dep:ratatui", "dep:crossterm"]
+
+[[bin]]
+name = "pdanet-linux"
+path = "src/main.rs"
+
+[[bin]]
+name = "pdanet-tui"
+path = "src/bin/pdanet-tui/main.rs"
+required-features = ["tui"]
 
 [profile.release]
 opt-level = 3
